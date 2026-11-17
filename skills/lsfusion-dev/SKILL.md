@@ -1200,8 +1200,11 @@ folder name has no extension) — the first file of a new `web/init/` needs
 one `restart`; and **compiled web sources** (`src/main/web/**`, bundled by
 the platform parent POM's `web-compile` plugin into `web/.compiled/*.js`
 and `.css` at build time) are not mirrored at all — in Maven mode a
-`restart` rebuilds them (`mvn compile`), and the non-Maven staging never
-compiles them, so such a project needs Maven on `PATH`. So after editing
+`restart` rebuilds them (`mvn compile`; a rebuild alone while the server
+runs does not reliably refresh them: the plugin deletes and re-creates
+`target/classes/web/.compiled`, and that re-created folder is not
+watched), and the non-Maven staging never compiles them, so such a
+project needs Maven on `PATH`. So after editing
 a copied file, **do not `restart` — reload
 the page**: a default `verify` starts a fresh browser (always a reload); a
 `verify -Session` deliberately does NOT reload the live page — pass
@@ -1214,11 +1217,20 @@ classpath copy counts, normally `target/classes`); whether the copy in
 (seconds), and a copy that failed is logged once in the server log as
 `FilesChangeWatcher processFile error` and not retried, so save the file
 again; whether the page was actually reloaded; whether the file sits in a
-folder created since the last start. Apart from that new-folder case, a
-`restart` is only needed when you also changed the **`.lsf`** side (e.g.
+folder created since the last start. Apart from that new-folder case and
+`src/main/web` sources, a `restart` is only needed when you also changed the **`.lsf`** side (e.g.
 the `CUSTOM 'name'` declaration, new form properties/actions the JS calls,
 the `onWebClientInit` registration itself) — that's schema. Pure JS/CSS
-iteration is a reload loop of seconds, not a 30 s restart loop.
+iteration outside `src/main/web` is a reload loop of seconds, not a 30 s
+restart loop. When an object group needs a **custom** view (none of the
+built-in views — table, `PIVOT`, `CALENDAR`, `MAP` — fits), the default is
+a React component registered as `reactView`, not a classic `CUSTOM`
+render function — a `.jsx` module under `src/main/web` (each edit:
+`restart`, see above), or, in a project without that build, a `.jsx`
+resource under `src/main/resources/web/init/` (transformed by the server
+when served; each edit: reload). Get the recipe, registration included,
+with `lsfusion_retrieve_docs("How-to Custom React views")` before writing
+one.
 
 **Report templates (`.jrxml`) follow the same rule — NO restart.**
 JasperReports templates are read from the classpath at print time (the
