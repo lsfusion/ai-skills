@@ -66,22 +66,25 @@ BENIGN_CONSOLE_SUBSTRINGS = (
     "NotAllowedError: Registration failed - permission denied",
 )
 
-# Console [error] prefixes that ARE first-class diagnoses, extracted from the
+# Console [error] messages that ARE first-class diagnoses, extracted from the
 # count into result["custom_view_errors"] so the caller can print each as its
 # own line. Both are platform-pinned message shapes:
 #   * a broken .jsx web resource is served as a console.error stub -
-#     "lsFusion .jsx transform failed for <resource>: <Babel error+position>"
-#     (JsxTransformer.transform, asserted by JsxTransformerTest) - so the
-#     component function never gets defined;
+#     "lsFusion .jsx <resource> failed to compile: <Babel error+position>"
+#     (JsxTransformer.stub; platforms before 2026-09 wrote "lsFusion .jsx
+#     transform failed for <resource>: ...") - so the component function
+#     never gets defined. The stub's other messages ("is still being
+#     compiled after a ... wait", "was interrupted while compiling") are
+#     no fault of the source and stay plain console errors;
 #   * every custom-view render failure logs under ONE prefix -
 #     "lsFusion custom view: ..." (GwtClientUtils.logLsfViewError), e.g.
 #     "'X' is not a component: it is not in the registry, ..." when a form
-#     draws a CUSTOM/custom= view whose function is missing.
-# Together they are the typical broken-custom-view signature: the container
-# renders empty (plus a short inline error) while the form itself opens fine.
-CUSTOM_VIEW_ERROR_PREFIXES = (
-    ("jsx-transform", "lsFusion .jsx transform failed for "),
-    ("custom-view",   "lsFusion custom view: "),
+#     draws a container's React custom whose component is missing (the
+#     container renders empty plus a short inline error; a group's CUSTOM
+#     of a missing name fails the form instead, "Field <fn> not found").
+CUSTOM_VIEW_ERROR_PATTERNS = (
+    ("jsx-transform", re.compile(r"lsFusion \.jsx (?:.+? failed to compile: |transform failed for )")),
+    ("custom-view",   re.compile(r"lsFusion custom view: ")),
 )
 
 # Uncaught page exceptions are NOT console messages: Playwright's console
@@ -2585,8 +2588,8 @@ def _finish(result: dict, console_lines: list[str], console_path: Path) -> int:
         if not l.startswith("[error]"):
             continue
         body = l[len("[error]"):].lstrip()
-        for kind, prefix in CUSTOM_VIEW_ERROR_PREFIXES:
-            if body.startswith(prefix):
+        for kind, pattern in CUSTOM_VIEW_ERROR_PATTERNS:
+            if pattern.match(body):
                 entry = by_msg.get(body)
                 if entry is None:
                     entry = {"kind": kind, "message": body, "count": 0}

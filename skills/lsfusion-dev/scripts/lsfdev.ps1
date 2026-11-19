@@ -701,7 +701,7 @@ function Get-ZipBuildDate([string]$path) {
 # lsfusion-server-<ver>.jar that setup downloaded. $null when not resolvable
 # yet (e.g. Maven mode before the first start-server). The Maven branch is
 # gated on the SAME condition Cmd-StartServer uses to pick the launch mode
-# (pom.xml present AND mvn on PATH) - a leftover maven-classpath.txt from a
+# (pom.xml present AND Find-Maven finds mvn) - a leftover maven-classpath.txt from a
 # past Maven-mode run must not shadow the jar the fallback mode actually
 # launches.
 function Get-ResolvedServerJar($cfg) {
@@ -1501,7 +1501,7 @@ function Cmd-Check {
     Write-Host ""
     $mvn = Find-Maven
     if ($mvn) { Ok "Maven found - $mvn (used for projects with pom.xml; skips server jar download)." }
-    else { Info "Maven not on PATH - only needed for Maven-based existing projects (pom.xml). The skill falls back to the downloaded server jar without it." }
+    else { Info "Maven not found (PATH, MAVEN_HOME, M2_HOME) - only needed for Maven-based existing projects (pom.xml). The skill falls back to the downloaded server jar without it." }
 
     Write-Host ""
     $cfg = Load-Config
@@ -1749,7 +1749,7 @@ function Cmd-Setup {
     # --- server jar (skipped for Maven projects: Maven resolves it itself) ---
     $mavenAvailable = (Test-MavenProject $ProjectDir) -and (Find-Maven)
     if ($mavenAvailable) {
-        Info "Maven project + Maven on PATH: skipping server jar download. 'start-server' will use the Maven-resolved classpath (lsfusion-server comes from pom.xml)."
+        Info "Maven project + Maven found: skipping server jar download. 'start-server' will use the Maven-resolved classpath (lsfusion-server comes from pom.xml)."
         # Clean up any leftover jar from earlier non-Maven setups - saves ~150 MB.
         Remove-Item (Join-Path $StateDir "lsfusion-server-*.jar") -Force -ErrorAction SilentlyContinue
     } else {
@@ -2081,7 +2081,7 @@ function Resolve-LaunchMode($cfg) {
             $useMaven = $true
             Info "Maven project detected; using Maven for dependencies and classpath."
         } else {
-            Warn "pom.xml present but Maven not on PATH - falling back to the downloaded server jar."
+            Warn "pom.xml present but Maven not found (PATH, MAVEN_HOME, M2_HOME) - falling back to the downloaded server jar."
         }
     }
     $jar = $null
@@ -3837,7 +3837,7 @@ function Cmd-Verify {
         }
     }
     if ($sawJsxFail) {
-        Info "A broken .jsx is served as that console-error stub INSTEAD of its script, so the component function never gets defined and every form using it renders an EMPTY custom container (short inline error in it) - that blank area on the screenshot is THIS failure, not a layout or data problem. Fix the .jsx at the position in the message and re-run once the fix reached the server's classpath copy - devmode mirrors src\main\resources into target\classes within seconds (see the 'Source mirroring' line start-server printed; a copy that failed is logged once as 'FilesChangeWatcher processFile error' in the server log and not retried - save the file again); no restart needed."
+        Info "A broken .jsx is served as that console-error stub INSTEAD of its script, so the component function never gets defined: a container's React custom using it renders EMPTY except a short inline error - that blank area on the screenshot is THIS failure, not a layout or data problem; an object group's CUSTOM using it is not registered as reactView, so the web client looks for a classic render function of that name and fails the form ('Field <fn> not found'). Fix the .jsx at the position in the message and re-run once the fix reached the server's classpath copy - devmode mirrors src\main\resources into target\classes within seconds (see the 'Source mirroring' line start-server printed; a copy that failed is logged once as 'FilesChangeWatcher processFile error' in the server log and not retried - save the file again); no restart needed."
     } elseif ($sawNotComponent) {
         Info "The named function is not a drawable component on this page: typo in the .lsf 'custom'/CUSTOM name, the defining web resource not loaded/registered, or its script died earlier (then the cause is usually a line above or in $($r.artifacts.console)). The affected container renders EMPTY except a short inline error."
         if ($pgErrs.Count) {

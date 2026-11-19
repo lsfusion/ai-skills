@@ -338,13 +338,21 @@ suffix, but any stack frames they carry stay in `verify-console.txt`. And
 `[WARN]` diagnosis lines above the total counter** (both kinds stay
 included in its count). A broken `.jsx` web resource
 is served by the platform as a `console.error` stub *instead of* its
-script, so the report prints `.jsx transform FAILED: … <resource>:
-<Babel error + source position>` (and any render-time `Custom view
-error: … '<fn>' is not a component`) plus what it means: the component
-function never got defined, so every form using it renders an **empty
-custom container** — the typical broken-custom-view signature; that
-blank area on the screenshot is this failure, not a layout or data
-problem. Fix the `.jsx` at the reported position and re-run — once the
+script, so the report prints `.jsx transform FAILED: lsFusion .jsx
+<resource> failed to compile: <Babel error + source position>` plus what
+it means: the component
+function never got defined. What a form using it then shows depends on
+where it is drawn. A container's `custom` whose name the platform takes
+for a React component shows a short inline `lsFusion: '<fn>' is not a
+registered component` in its otherwise **empty area**, and the report
+adds the matching `Custom view error: lsFusion custom view: '<fn>' is
+not a component: …` line — that blank area on the screenshot is this failure, not a layout
+or data problem. An object group's `CUSTOM '<fn>'` is chosen as React
+only when the name is registered as `reactView`, which the failed file
+never did, so the web client looks for a classic render function of that
+name instead and throws `Field <fn> not found` while it builds the form
+— the failure is on the form itself, not in an empty container. Fix the
+`.jsx` at the reported position and re-run — once the
 devmode mirror has copied the saved file into `target/classes` (seconds),
 the next page load picks it up, no restart; the web-resources note in
 SKILL.md step 4 has the cases where it does not (flat project, devmode

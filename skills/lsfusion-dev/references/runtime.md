@@ -71,7 +71,8 @@ plus the server-side dependencies — never both `.` and `src/main/lsfusion`
 together, because that would make lsFusion discover the same `.lsf` file
 through two paths and bail out with *"module 'X' has already been added"*.
 
-- **Maven project (`pom.xml` present) + Maven on `PATH`** — the skill
+- **Maven project (`pom.xml` present) + Maven found** (`mvn` on `PATH`,
+  else `MAVEN_HOME` / `M2_HOME`) — the skill
   uses Maven for the whole dependency story. `setup` skips the
   `lsfusion-server-<ver>.jar` download entirely; on `start-server` the
   skill runs `mvn -q -DskipTests compile` (incremental, fast after the
@@ -105,7 +106,7 @@ through two paths and bail out with *"module 'X' has already been added"*.
   the server is newer; `mvn -U -DskipTests compile` + `restart` updates the
   server when the war is newer. See the troubleshooting row below.
 
-- **Maven project but Maven not on `PATH`**, or **bare Maven layout with
+- **Maven project but Maven not found**, or **bare Maven layout with
   no `pom.xml`** — the skill stages the build itself. On every
   `start-server` it wipes `target/classes/`, copies
   `src/main/resources/**` and `src/main/lsfusion/**` into it (and

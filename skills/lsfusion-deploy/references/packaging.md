@@ -31,6 +31,7 @@ target/classes/
 ├── images/                           # copied from src/main/resources/images/
 ├── sql/                              # copied from src/main/resources/sql/
 ├── web/                              # copied from src/main/resources/web/
+│   └── .compiled/                    # bundles (.js, .css) + manifest.json the web-compile plugin builds from src/main/web/, if the project has it
 ├── builddef.lst                      # AspectJ build descriptor — leftover from the compile, harmless at runtime
 ├── com/                              # compiled .class files from src/main/java/com/...
 │   └── example/

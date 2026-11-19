@@ -519,7 +519,8 @@ Run `check`. It reports Java, PostgreSQL, Python, git, and Maven.
   new project or run sources already on disk. If git is missing and the user
   wants to clone a repo, ask them to install it.
 - **Maven** is needed only for **Maven-based projects** (a `pom.xml` at the
-  project root). When Maven is on `PATH` the skill builds with it and pulls
+  project root). When Maven is found (`mvn` on `PATH`, else
+  `MAVEN_HOME` / `M2_HOME`) the skill builds with it and pulls
   `lsfusion-server` straight from `pom.xml` (no jar download, exact dependency
   graph). Without Maven the skill still runs such projects by staging the build
   itself against the downloaded server jar — so Maven is **recommended but not
@@ -609,7 +610,7 @@ Follow the MCP rules above (guidance first, then a docs lookup per construct).
 **Default scaffold for a new from-scratch project.** Use the standard
 **Maven-style directory layout** that every existing lsFusion solution
 ships with. The skill's runtime auto-detects this layout (with or without
-Maven on `PATH`) and the deploy skill expects it too, so this is the path
+Maven) and the deploy skill expects it too, so this is the path
 of least surprise for everything downstream.
 
 Create the following tree at the project root (where you run `lsfdev.ps1`):
@@ -679,7 +680,7 @@ logics.topModule = Project
 
 After creating the tree, just run `setup` (or `start` if setup is already
 done). The project's own `lsfusion.properties` sets the top module; you
-don't need to pass `-TopModule` separately. If Maven is on `PATH`, the
+don't need to pass `-TopModule` separately. If Maven is found, the
 skill switches to Maven mode automatically once you add a `pom.xml`; if
 not, `start-server` stages the project itself — it copies
 `src/main/resources/**` and `src/main/lsfusion/**` into `target/classes/`
@@ -1204,7 +1205,7 @@ and `.css` at build time) are not mirrored at all — in Maven mode a
 runs does not reliably refresh them: the plugin deletes and re-creates
 `target/classes/web/.compiled`, and that re-created folder is not
 watched), and the non-Maven staging never compiles them, so such a
-project needs Maven on `PATH`. So after editing
+project needs Maven (on `PATH`, or under `MAVEN_HOME` / `M2_HOME`). So after editing
 a copied file, **do not `restart` — reload
 the page**: a default `verify` starts a fresh browser (always a reload); a
 `verify -Session` deliberately does NOT reload the live page — pass
@@ -1511,7 +1512,8 @@ front of step 2:
    keeps control of `logics.topModule`, namespaces, and the rest, so the skill
    does not silently change how the project loads.
 3. **`start`, `verify`, `restart`** all behave the same. When the project has
-   `pom.xml` **and Maven is on `PATH`**, the skill switches to Maven mode:
+   `pom.xml` **and Maven is found** (`mvn` on `PATH`, else
+   `MAVEN_HOME` / `M2_HOME`), the skill switches to Maven mode:
    - `setup` does **not** download `lsfusion-server-<ver>.jar` — Maven will
      pull it (and every other dependency) from `pom.xml`. Saves ~150 MB and
      guarantees the exact version the project expects.
@@ -1522,7 +1524,7 @@ front of step 2:
      the dependency graph the project's `pom.xml` defines**.
    - First run is slow (Maven downloads deps); subsequent restarts are quick
      because both the compiled classes and the classpath are cached.
-   If Maven is not on `PATH`, the skill still works — it falls back to the
+   If Maven is not found, the skill still works — it falls back to the
    downloaded `lsfusion-server-<ver>.jar` and stages a Maven-style build
    itself: each `start-server` wipes `target/classes/`, copies
    `src/main/resources/**` and `src/main/lsfusion/**` into it, compiles
