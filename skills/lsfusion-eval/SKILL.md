@@ -66,7 +66,8 @@ you make from reading local code is wrong.
 | Confirm a class / property / form exists in the running schema | **This skill** — `RETURN OVERRIDE (GROUP SUM 1 IF Class c IS Class), 0;` over `/eval/action`: 200 + count = exists, 500 "not found" = it doesn't |
 | Count / sample data | **This skill** — `RETURN <expr>;` (or `RETURN JSON FROM ...` for tabular data) |
 | See the `.lsf` source actually loaded on a remote host | **This skill** — `/files/list`, `/files/read`, `/files/search` on the web port |
-| Inspect physical DB tables / columns / indexes | Direct `psql` — but this is a last resort; **first ask the user**, per the rule in the **lsfusion-dev** skill. lsFusion mangles names; raw SQL almost always misleads. |
+| Inspect physical DB tables / columns / indexes, or read data through SQL | Direct `psql` — but this is a last resort; **first ask the user**, per the rule in the **lsfusion-dev** skill. lsFusion mangles names; raw SQL almost always misleads. |
+| Check which database the server is connected to, or whether a database / table exists | Read-only catalog queries (`pg_stat_activity`, `pg_database`, `information_schema.tables`) — metadata, not data, so no need to ask first (lsfusion-dev skill, the direct-SQL rule) |
 | Edit `.lsf` source | The lsfusion-dev skill + IDE MCP tools |
 | Deploy a new jar | The lsfusion-deploy skill |
 
@@ -75,9 +76,10 @@ step 5) is the same locally and remotely — never UI first: **server log**
 (`tail /var/log/lsfusion6-server/stdout.log` over SSH, or `lsfdev.ps1 log`)
 → **API** (this skill's `/eval/action` and `/files/*`) → **UI** (lsfusion-dev
 `verify` — the local install by default, any reachable host with `-Url`;
-Part 3 for its prerequisites, limits and the script fallback). Direct `psql` is only
-for what neither log nor API can answer (DBA recovery, physical-layout
-debugging) — and only after asking the user.
+Part 3 for its prerequisites, limits and the script fallback). Direct `psql` against
+the data is only for what neither log nor API can answer (DBA recovery,
+physical-layout debugging) — and only after asking the user; read-only
+connection / catalog metadata is the exception.
 
 ## Part 1: HTTP Action API
 

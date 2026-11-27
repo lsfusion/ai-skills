@@ -243,7 +243,9 @@ persisted),
 (restart: restart Tomcat as well — after `setup -RefreshWar` or a changed
 `-TomcatOpts`/`-WebPort`, never for `.lsf` edits), `-User` /
 `-Password` (the account `verify` logs in with and `api` calls as),
-`-FullStart`, `-RefreshWar` (setup:
+`-FullStart`, `-TakeOverDb` (start/restart: start on a database another
+project last started — only on the user's say-so, see *Database binding*),
+`-RefreshWar` (setup:
 re-download the client war at the same version — the `-SNAPSHOT`
 war↔server build-drift fix, see below), `-Url`, `-OpenScript` /
 `-OpenScriptFile` / `-OpenExpect` (verify: direct form open), `-Click`,
@@ -784,6 +786,23 @@ the **actual** connection through `pg_stat_activity` and prints
 investigate before writing any data (runtime.md, *"silently ignores
 db.name"*). `status` shows the same at a glance as `Database: <name>
 (N connections)`; 0 connections under a running server is the same red flag.
+Each start also records this project as the database's owner (a PostgreSQL
+comment with the project path), and `setup`, every start and `status` check
+it before the sync. When the database **was last started by another
+project** (same `-AppId`, or a copied project folder) or **another lsFusion
+server on this machine is connected to it right now**, start / restart
+**refuse to run** (`Not starting: database '<name>' is not this project's
+alone`, exit 1; nothing is stopped, a running server stays up) — two logics
+in one database drop each other's tables on every start. Give
+this project its own database with `setup -AppId <new id>`; pass
+`-TakeOverDb` only when the user confirms the other project may lose the
+database. A database **last started by an earlier setup of this same
+folder** (a reused folder with a new app inherits the old app's database)
+or **with tables but no owner record** (a restored dump, one made by hand
+or by an older skill version) only warns — expected after a restore or a
+wiped `.lsfusion-dev/`, otherwise it explains objects that "came from
+nowhere". Details:
+runtime.md, *"Is the database really this project's own?"*.
 
 **UI language.** On a host with a non-English locale the system UI
 (navigator, captions, validation messages) comes up in the **host
@@ -1412,11 +1431,29 @@ versions or after any `restart -FullStart`. A `SELECT` against the lsFusion
 DB looks authoritative and is almost always wrong, misleading, or both.
 Direct `psql` is a **last resort** — DBA-level recovery, debugging schema
 corruption, or comparing physical layout between two installs. Before
-running any `psql` / `pg_dump` / direct-SQL command against the project's
-database, **ask the user first** and explain why the three lsFusion-layer
-checks above (log → API → UI) aren't enough for the situation at hand. Do
-not run direct DB queries silently just because you have the password —
-even read-only ones can lead you to false conclusions you then act on.
+running any `psql` / `pg_dump` / direct-SQL command that reads or changes
+the project's **data**, **ask the user first** and explain why the three
+lsFusion-layer checks above (log → API → UI) aren't enough for the
+situation at hand. Do not run such queries silently just because you have
+the password — even read-only ones can lead you to false conclusions you
+then act on.
+
+**Connection and catalog metadata are not data — reading them needs no
+permission.** Which database the server is actually connected to
+(`pg_stat_activity`), whether a database exists (`pg_database`), and
+whether a table exists or which tables a database holds
+(`information_schema.tables`) say nothing about business data, and they are
+the right tool for "is the server on the database I think it is?" and "did
+the schema get created there?" — for example after
+`relation "_auto_<ns>_<class>" does not exist` on `APPLY`, which usually
+means the table was never created in the database the server really uses.
+The skill already runs these checks itself (the post-start
+`Database binding verified` / `DATABASE MISMATCH` verdict, the `status`
+*Database* line, the warnings about a database that already holds tables or
+has other connections — runtime.md, *How the processes are launched*); read those first,
+query yourself only for what they don't show. Read-only `SELECT`s against
+these catalogs are fine; anything that writes (`CREATE` / `DROP DATABASE`,
+DML) is still the user's call.
 
 ### 6. Open the app for the user
 

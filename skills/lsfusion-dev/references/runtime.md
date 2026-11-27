@@ -33,6 +33,11 @@ configuration, or when you need to change ports/versions.
     │                             so a stopped/aborted tool call can't kill them;
     │                             .result = "ok" or the reason for the in-tree
     │                             fallback)
+    ├── install-id                8 hex chars made when the owner record is
+    │                             first written (setup creating the database,
+    │                             or the first start); tells this install from
+    │                             an earlier one in the same folder - see "Is
+    │                             the database really this project's own?"
     ├── server-initialized.flag   marker (content: the db.name it certifies);
     │                             light start is used once it exists. Cleared
     │                             on version switch, when the DB had to be
@@ -164,6 +169,72 @@ same as `Database: <name> (N connections)` and flags a mismatch for a running
 server. Values with whitespace can't survive argument joining and stay
 file-only; ports are deliberately file-only (safe defaults, no silent-fallback
 history).
+
+**Is the database really this project's own?** Two projects on one database
+destroy each other: every start syncs its own logic into the database and,
+with the dev drop settings, drops the other's tables and data. Typical
+causes: two projects with the same `-AppId`, or a copied project folder
+(`settings.properties` carries `db.name` along).
+
+*Owner record.* Right before every server launch — and when `setup` /
+`start` creates the database — the skill puts a PostgreSQL comment on the
+project database: `lsfusion-dev project <path hash>/<install id> on
+<COMPUTER>: <project path>`. It is not a table (the schema sync never sees
+it), it lives with the database itself (survives a platform upgrade and a
+failed start; a copied folder does not copy it), and pgAdmin shows it as the
+database's comment. The install id (`.lsfusion-dev/install-id`) tells this
+install from an earlier one in the same folder. Writing the comment needs the
+database owner or a superuser. A database that already carries a comment of
+its own keeps it: no record is written, and the checks treat the database as
+unrecorded (once started, the init marker adopts it).
+
+*Checks* — `setup`, every `start` / `start-server` / `restart`, and `status`,
+always before the server touches the database:
+- **another project's record** — `Database '<name>' was last started by
+  another project: <path>`. A record is stale, and ignored, when on this
+  computer that folder no longer exists or its `settings.properties` points
+  at another database now (the other project got its own app id): this
+  project then simply takes the database over.
+- **other connections right now** — clients on the project database that are
+  not this project's own server (`pg_stat_activity`; each connection is tied
+  to its local process by the client's address and port; this project's
+  server is recognized by its PID file or the `-Dlsfdev.project=<dir>` on
+  its command line): `… in use right now by … PID <n> java (lsfdev server of
+  <path>)`. A local process whose command line shows an lsFusion server
+  (`BusinessLogicsBootstrap`, the server jar, lsfdev's project marker) is
+  another server; a database tool or script (psql, pgAdmin, DBeaver, a Java
+  JDBC tool) is harmless. A client that ties to no local process — another
+  machine, or a proxy such as a dockerized PostgreSQL — cannot be inspected
+  and only warns (as many of them as this project's own server has unmatched
+  sockets open are taken for its own; one on a loopback address is a client
+  that has just exited and is skipped); another lsfdev project there is
+  caught by its owner record anyway.
+- **an earlier setup of this same folder** — the record names this folder
+  but another install id: `.lsfusion-dev/` was recreated since, most often
+  because the folder now holds a new app, which got the old one's derived
+  app id and so its database, tables and data. Warns (with the table counts
+  below) when the database holds tables; never blocks — it may just as well
+  be the same app after a wiped state dir.
+- **no record at all, but tables** — a restored dump, a database made by
+  hand or by an IDE run, or one used by an older version of the skill. The
+  warning says how many of the tables belong to this project's modules (by
+  their `<namespace>_` / `_auto_<namespace>_` names). A database this install
+  had already started on (its init marker names it) is adopted silently, so a
+  plugin update raises nothing.
+
+*Start refused.* On another project's record or another lsFusion server on
+this machine connected, `start` / `start-server` / `restart` print `Not
+starting: database '<name>' is not this project's alone - …` and exit 1
+**before** the JVM is launched — a warning seconds before the sync could not
+be acted on. The check runs before anything is stopped, so a refused restart
+leaves this project's running server as it was. `setup` and `status` only
+warn and say that the next start will refuse. The fix is
+almost always `setup -AppId <new id>` for this project. Only when the
+other project is meant to give the database up (or it is this very project
+in a new folder, with an explicit app id) start with `-TakeOverDb`: the
+database becomes this project's and the other project's tables go. A
+database without a record never blocks a start — a restored dump is
+legitimate; the start records this project as its owner.
 
 **Development JVM options.** `-Dlsfusion.server.devmode=true` is set by
 default for local development; `setup -NoDevMode` persists it off

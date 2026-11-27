@@ -651,7 +651,7 @@ This straddles both skills: the **remote half** (dump + transfer) lives here; th
    ```
    powershell -ExecutionPolicy Bypass -File .claude/skills/lsfusion-dev/scripts/lsfdev.ps1 restart
    ```
-   In the log, look for `Comparing modulesHash: old <X>, new <X>` — same hash on both sides means the local sources match the schema the prod DB was last written with. Different hashes → schema sync runs (usually fine if platform versions match; pay attention to "Dropping ..." lines that would mean local sources drifted from prod).
+   Before the launch `lsfdev` warns that the database `already holds N tables, but no lsfusion-dev project has recorded a start on it` — expected after a restore (the restored tables are the project's own modules); the start then records the project as the database's owner. In the log, look for `Comparing modulesHash: old <X>, new <X>` — same hash on both sides means the local sources match the schema the prod DB was last written with. Different hashes → schema sync runs (usually fine if platform versions match; pay attention to "Dropping ..." lines that would mean local sources drifted from prod).
 
 ### Refreshing the snapshot later
 

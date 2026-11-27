@@ -66,6 +66,10 @@ param(
     # role-based UI. On 'setup' it is persisted (undo: -NoDevMode:$false);
     # on start/start-server/restart it applies to that run only.
     [switch]$NoDevMode,
+    # start / start-server / restart: start even though the database was last
+    # started by another project (or another lsFusion server is connected to
+    # it) - the database becomes this project's. See Test-DatabaseNeighbours.
+    [switch]$TakeOverDb,
     # 'keep-running -Off': re-enable the session-end auto-stop for the project.
     [switch]$Off
 )
@@ -844,9 +848,334 @@ function Test-DbBinding($cfg, [int]$serverPid) {
     return @{ state = 'unverified'; detail = "database exists but no connections visible" }
 }
 
-function Ensure-Database($cfg) {
+# The db.name the init marker certifies: $null = no marker (this install never
+# completed a start), "" = a marker without a name (older installs; adopted as
+# matching) or an unreadable one. ReadAllText, not Get-Content: PS 5.1 would
+# decode the BOM-less file as ANSI and mangle a non-ASCII db.name.
+function Get-InitMarkerDb {
+    $marker = Join-Path $StateDir "server-initialized.flag"
+    if (-not (Test-Path $marker)) { return $null }
+    try { return ("" + [IO.File]::ReadAllText($marker)).Trim().TrimStart([char]0xFEFF) } catch { return "" }
+}
+
+# The project folder a JVM was launched for by lsfdev: every server, dryrun
+# and Tomcat JVM gets -Dlsfdev.project=<dir> on its command line (quoted as a
+# whole when the path has spaces). $null when absent. Compare the result
+# whole (-ieq), never as a substring: C:\x\app would also match C:\x\app2.
+function Get-LsfdevProjectOf([string]$cmdline) {
+    if (-not $cmdline) { return $null }
+    $m = [regex]::Match($cmdline, '(?i)"-Dlsfdev\.project=([^"]*)"|-Dlsfdev\.project=([^\s"]+)')
+    if (-not $m.Success) { return $null }
+    $v = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+    return $v.TrimEnd('\')
+}
+
+# Client connections to the project database that are NOT this project's own
+# application server. Each pg_stat_activity row is tied to a local process
+# through the client's end of the TCP connection on this machine: LocalAddress
+# = the client_addr the server sees, LocalPort = client_port (matching the
+# address too keeps a remote client that happens to use the same port number
+# off a local process). This project's server is recognized by its PID file
+# or by the lsfdev marker on its command line (also an orphan the PID file
+# lost).
+# Rows that tie to no live local process:
+#  - loopback: the client is already gone - typically a JVM just stopped,
+#    whose backends outlive it for a moment - so it is dropped (unless the
+#    socket lookup returned nothing at all: then it is kept as unknown);
+#  - another address: a client on another machine, or one behind a proxy /
+#    NAT (a dockerized PostgreSQL sees the gateway's address and port, not
+#    the client's). Nothing to inspect; as many of them as this project's own
+#    server holds unmatched sockets to the database port are taken for its
+#    own connections and dropped.
+# Returns a list of @{ procId; proc; app; addr; server; project } - empty
+# when there are none - or $null when it could not be inspected (psql
+# missing / query failed). server = $true only on local evidence: the
+# command line shows an lsFusion server (BusinessLogicsBootstrap, the server
+# jar, lsfdev's project marker), or - when it cannot be read - a Java
+# process with the JDBC driver's default application_name. project = the
+# lsfdev project folder of that server, if any.
+function Get-ForeignDbConnections($cfg) {
+    $ErrorActionPreference = 'SilentlyContinue'
+    $dbq = ("$($cfg.dbName)" -replace "'", "''")
+    $rows = Invoke-PgQuery $cfg "SELECT coalesce(client_port::text, '') || '|' || coalesce(host(client_addr), 'socket') || '|' || coalesce(application_name, '') FROM pg_stat_activity WHERE datname = '$dbq' AND backend_type = 'client backend' AND pid <> pg_backend_pid()"
+    if ($null -eq $rows) { return $null }
+    $rows = @(@($rows) | Where-Object { "$_".Trim() })
+    if (-not $rows.Count) { return ,@() }
+    $hp = Get-PgHostPort $cfg
+    $self = "$ProjectDir".TrimEnd('\')
+    $ownPid = 0
+    if (Test-Path $ServerPid) { [int]::TryParse((Get-Content $ServerPid -Raw -Encoding UTF8).Trim(), [ref]$ownPid) | Out-Null }
+    $sockets = @{}
+    foreach ($c in @(Get-NetTCPConnection -RemotePort $hp.Port -State Established -ErrorAction SilentlyContinue)) {
+        $sockets["$($c.LocalAddress)|$($c.LocalPort)"] = [int]$c.OwningProcess
+    }
+    $procs = @{}
+    $procOf = {
+        param([int]$procId)
+        if (-not $procs.ContainsKey($procId)) {
+            $procs[$procId] = if (Process-Alive $procId) {
+                $cmd = "$((Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue).CommandLine)"
+                $proj = Get-LsfdevProjectOf $cmd
+                @{ name = "$((Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName)"; cmd = $cmd; project = $proj
+                   own = [bool](($proj -and $proj -ieq $self) -or ($procId -eq $ownPid -and -not $proj)) }
+            } else { $null }
+        }
+        return $procs[$procId]
+    }
+    $result = @(); $remote = @(); $matched = @{}
+    foreach ($r in $rows) {
+        $p = "$r".Trim().Split([char[]]@('|'), 3)
+        if ($p.Count -lt 3) { continue }
+        $addr = $p[1]; $app = $p[2]; $key = "$addr|$($p[0])"
+        $info = $null
+        if ($sockets.ContainsKey($key)) { $matched[$key] = $true; $info = & $procOf $sockets[$key] }
+        if (-not $info) {
+            # An empty socket list means the lookup itself failed (a live local
+            # client always has a socket): keep such rows as unknown instead.
+            if ($sockets.Count -and $addr -match '^(127\.|::1$|::ffff:127\.)') { continue }
+            $remote += [pscustomobject]@{ procId = 0; proc = ""; app = $app; addr = $addr; server = $false; project = $null }
+            continue
+        }
+        if ($info.own) { continue }
+        $server = if ($info.cmd) { $info.cmd -match '(?i)BusinessLogicsBootstrap|-Dlsfdev\.project=|-jar\s+("[^"]*lsfusion-server[^"]*\.jar"|\S*lsfusion-server\S*\.jar)' }
+                  else { ($info.name -match '^javaw?$') -and ($app -eq 'PostgreSQL JDBC Driver') }
+        $result += [pscustomobject]@{ procId = $sockets[$key]; proc = $info.name; app = $app; addr = $addr; server = [bool]$server; project = $info.project }
+    }
+    if ($remote.Count) {
+        $ownUnmatched = @($sockets.Keys | Where-Object { -not $matched.ContainsKey($_) } |
+            Where-Object { $i = & $procOf $sockets[$_]; $i -and $i.own }).Count
+        $result += @($remote | Select-Object -Skip $ownUnmatched)
+    }
+    return ,$result
+}
+
+# Owner record: a PostgreSQL comment on the project database naming the
+# lsfusion-dev project that last started a server on it, one line:
+#   lsfusion-dev project <path hash>/<install id> on <COMPUTERNAME>: <path>
+# Hash, install id and computer are what gets compared (ASCII, so no
+# console-encoding games); the path is for people (pgAdmin shows it too). A
+# comment is not a table - the lsFusion schema sync never sees or drops it -
+# and it lives with the database itself, so it survives a platform upgrade
+# (which clears the init marker) and a failed start, and it is NOT copied
+# along with a copied project folder (the path hash differs).
+# The install id (.lsfusion-dev/install-id, made when the owner record is
+# first written: setup creating the database, or the first start) tells
+# this install from an EARLIER one in the same folder: a folder reused for a
+# new app (its .lsfusion-dev/ recreated) gets the derived app id - and so
+# the database - of the old one, with its tables and data.
+function Get-InstallId([switch]$Create) {
+    $f = Join-Path $StateDir "install-id"
+    try {
+        if (Test-Path $f) {
+            $v = ("" + [IO.File]::ReadAllText($f)).Trim()
+            if ($v -match '^[0-9a-f]{8}$') { return $v }
+        }
+    } catch {}
+    if (-not $Create) { return $null }
+    $v = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    try { [IO.File]::WriteAllText($f, $v) } catch {}
+    return $v
+}
+
+function ConvertFrom-HexUtf8([string]$hex) {
+    $hex = "$hex".Trim()
+    if (-not $hex -or ($hex.Length % 2) -or $hex -notmatch '^[0-9a-fA-F]+$') { return "" }
+    $bytes = New-Object byte[] ([int]($hex.Length / 2))
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring(2 * $i, 2), 16) }
+    return [Text.Encoding]::UTF8.GetString($bytes)
+}
+
+# $null = could not read (psql missing / query failed); @{ none = $true;
+# foreign } = no record - foreign when the database carries a comment that
+# is not ours (start then leaves it alone and writes no record); else
+# @{ host; path; samePath; self }: samePath = this folder on this computer,
+# self = and this very install. The comment travels as hex: psql output
+# through a PS 5.1 pipe would mangle a non-ASCII path.
+function Get-DbOwner($cfg) {
+    $dbq = ("$($cfg.dbName)" -replace "'", "''")
+    $hex = Invoke-PgQuery $cfg "SELECT coalesce(encode(convert_to(shobj_description(oid, 'pg_database'), 'UTF8'), 'hex'), '') FROM pg_database WHERE datname = '$dbq'"
+    if ($null -eq $hex) { return $null }
+    $text = ConvertFrom-HexUtf8 "$(@($hex) -join '')"
+    $m = [regex]::Match($text, '^lsfusion-dev project ([0-9a-f]{8})/([0-9a-f]{8}) on (\S+): (.+)$', 'Singleline')
+    if (-not $m.Success) { return @{ none = $true; foreign = [bool]$text.Trim() } }
+    $samePath = ($m.Groups[1].Value -eq (Get-ProjectPathHash $ProjectDir 8)) -and ($m.Groups[3].Value -ieq $env:COMPUTERNAME)
+    $self = $samePath -and ($m.Groups[2].Value -eq (Get-InstallId))
+    return @{ none = $false; host = $m.Groups[3].Value; path = $m.Groups[4].Value; samePath = $samePath; self = $self }
+}
+
+# "<n> tables, <how many are this project's>" for a warning, or $null when
+# the database holds no tables. pg_stat_user_tables is per database; lsfpool
+# holds the server's temporary-table pool, not schema; n_live_tup is an
+# estimate. Every lsFusion database carries a few hundred platform tables -
+# the telling part is this project's own, named <ns>_<table> or
+# _auto_<ns>_<class>. Only a hint for the reader: no decision rests on it.
+function Get-TablesSummary($cfg) {
+    $rows = Invoke-PgQuery $cfg "SELECT relname || '|' || n_live_tup FROM pg_stat_user_tables WHERE schemaname = 'public'" "$($cfg.dbName)"
+    $tables = @(@($rows) | Where-Object { "$_".Trim() } | ForEach-Object {
+        $t = "$_".Trim().Split('|'); [pscustomobject]@{ name = $t[0]; rows = [long]("0$($t[1])" -replace '\D', '') } })
+    if (-not $tables.Count) { return $null }
+    $prefixes = @(Get-ProjectNamespaces | ForEach-Object { "${_}_"; "_auto_${_}_" })
+    $own = @($tables | Where-Object { $n = $_.name; @($prefixes | Where-Object { $n.StartsWith($_) }).Count })
+    if ($own.Count) { return "$($tables.Count) tables, $($own.Count) of them of this project's modules (~$([long](($own | Measure-Object -Property rows -Sum).Sum)) rows)" }
+    return "$($tables.Count) tables, none of them of this project's modules"
+}
+
+# Record this project as the database's owner. The text goes in as a U&''
+# literal with every non-ASCII char escaped, and through format(%I, %L) in
+# a DO block: no double quotes on the psql command line (PS 5.1 eats them
+# from native arguments) and no dependency on the client encoding.
+# COMMENT ON DATABASE needs the database owner (or a superuser); $false
+# when it could not be written - the checks then treat the database as
+# unrecorded.
+function Set-DbOwner($cfg) {
+    $sb = New-Object Text.StringBuilder
+    $tag = "$(Get-ProjectPathHash $ProjectDir 8)/$(Get-InstallId -Create) on $env:COMPUTERNAME"
+    foreach ($ch in ("lsfusion-dev project ${tag}: $ProjectDir").ToCharArray()) {
+        $code = [int]$ch
+        if ($ch -eq [char]'\') { [void]$sb.Append('\\') }
+        elseif ($ch -eq [char]"'") { [void]$sb.Append("''") }
+        elseif ($code -lt 32 -or $code -gt 126) { [void]$sb.Append('\' + $code.ToString('X4')) }
+        else { [void]$sb.Append($ch) }
+    }
+    $dbLit = "'" + ("$($cfg.dbName)" -replace "'", "''") + "'"
+    $sql = 'DO $lsfdev$ BEGIN EXECUTE format(''COMMENT ON DATABASE %I IS %L'', ' + $dbLit + ", U&'" + $sb.ToString() + "'); END `$lsfdev`$"
+    return ($null -ne (Invoke-PgQuery $cfg $sql))
+}
+
+# Is the project database really this project's own? Run BEFORE the server
+# syncs its logic into the database (setup and every start call this via
+# Ensure-Database, status directly), because that sync - with the dev drop
+# settings - is what destroys a neighbour's tables:
+#  1. other clients are connected to it right now (typical: another project
+#     with the same app id, or a server started outside lsfdev);
+#  2. the owner record names another project (same app id, or a copied
+#     project folder that carried db.name along) - unless that record is
+#     provably stale: on this computer, the folder is gone or its settings
+#     point at another database now;
+#  3. the owner record names an earlier install in this same folder (its
+#     .lsfusion-dev/ recreated - typically a reused folder with a new app)
+#     while the database holds tables;
+#  4. no owner record at all (a restored dump, a database made by hand or by
+#     an IDE run, or one used by an older lsfdev) while it already holds
+#     tables. The init marker of THIS install adopts a database it started
+#     on before owner records existed, so a plugin update raises nothing.
+# 1 (when a client is another lsFusion server on this machine) and 2 block a start
+# (-Enforce: $script:DbStartBlocked + reasons); setup / status only warn and
+# say that the next start will refuse. 3 and 4 never block: the same app
+# after a wiped state dir, or a restored dump, is legitimate.
+function Test-DatabaseNeighbours($cfg, [switch]$Enforce) {
+    $db = "$($cfg.dbName)"
+    $blockers = @()
+    $foreign = Get-ForeignDbConnections $cfg
+    if ($null -ne $foreign -and @($foreign).Count) {
+        $describe = {
+            param($list)
+            @($list | Group-Object { "$($_.procId)|$($_.proc)|$($_.app)|$($_.addr)|$($_.project)" } | ForEach-Object {
+                $f = $_.Group[0]
+                $who = if ($f.procId) { "PID $($f.procId) $($f.proc)" } else { "client $($f.addr)" }
+                if ($f.project) { $who += " (lsfdev server of $($f.project))" }
+                elseif ($f.server) { $who += " (lsFusion server)" }
+                elseif ($f.app) { $who += " '$($f.app)'" }
+                if ($_.Count -gt 1) { $who += " x$($_.Count)" }
+                $who
+            }) -join '; '
+        }
+        Warn "Database '$db' is in use right now by $(@($foreign).Count) other connection(s): $(& $describe $foreign)."
+        $servers = @($foreign | Where-Object { $_.server })
+        $unknown = @($foreign | Where-Object { -not $_.procId -and $_.app -eq 'PostgreSQL JDBC Driver' })
+        if ($servers.Count) {
+            Info "Another lsFusion server on this database: both servers sync their own logic into it and drop each other's tables on every start. Stop it, or give this project its own database: setup -AppId <new id>."
+            $blockers += "another lsFusion server is connected to it right now: $(& $describe $servers)"
+        } elseif ($unknown.Count) {
+            Info "A JDBC client from $(@($unknown | ForEach-Object { $_.addr } | Sort-Object -Unique) -join ', ') cannot be tied to a process here (another machine, a proxy such as a dockerized PostgreSQL, or a client that just exited). If it is another lsFusion server, it and this project drop each other's tables; another lsfdev project would also have left its owner record, checked below."
+        } else {
+            Info "None of them is an lsFusion server (database tools, scripts) - harmless."
+        }
+    }
+    $owner = Get-DbOwner $cfg
+    if ($null -ne $owner -and -not $owner.none) {
+        $script:DbOwnerIsSelf = [bool]$owner.self
+        if ($owner.samePath -and -not $owner.self) {
+            # This folder, but not this install: .lsfusion-dev/ was recreated
+            # since - most often the folder now holds a new app, which got
+            # the old one's derived app id and so its database.
+            $summary = Get-TablesSummary $cfg
+            if ($summary) {
+                Warn "Database '$db' was last started by an earlier setup of this same folder (.lsfusion-dev/ has been recreated since), so it may hold that earlier app's tables and data: $summary."
+                Info "If it is the same app, carry on - the next start makes this install the owner. If this folder now holds a different app that should start on an empty database: setup -AppId <new id>."
+            }
+        } elseif (-not $owner.self) {
+            $here = ($owner.host -ieq $env:COMPUTERNAME)
+            $where = if ($here) { $owner.path } else { "$($owner.path) on computer $($owner.host)" }
+            # A stale record (checkable on this computer only) stands in the
+            # way of nothing: the other project is gone or has its own
+            # database now - this one simply takes the database over.
+            $stale = $null
+            if ($here) {
+                if (-not (Test-Path -LiteralPath $owner.path -PathType Container)) { $stale = "that folder no longer exists" }
+                else {
+                    $theirs = $null
+                    foreach ($sf in @("conf\settings.properties", "settings.properties")) {
+                        $v = Get-SettingsValue (Join-Path $owner.path $sf) "db.name"
+                        if ($null -ne $v -and "$v".Trim()) { $theirs = "$v".Trim(); break }
+                    }
+                    if ($null -ne $theirs -and $theirs -cne $db) { $stale = "that project is on database '$theirs' now" }
+                }
+            }
+            if ($stale) {
+                Info "Database '$db' was last started by the project in $where, but $stale - this project takes it over on its next start."
+            } else {
+                Warn "Database '$db' was last started by another project: $where. Each project's start syncs its own logic into the database and, with the dev drop settings, drops the other's tables and data."
+                $blockers += "it was last started by the project in $where"
+            }
+        }
+    } elseif ($null -ne $owner) {
+        $script:DbForeignComment = [bool]$owner.foreign
+        $certified = Get-InitMarkerDb
+        if (-not ($null -ne $certified -and ($certified -eq "" -or $certified -ceq $db))) {
+            $summary = Get-TablesSummary $cfg
+            if ($summary) {
+                Warn "Database '$db' already holds tables, but no lsfusion-dev project has recorded a start on it (a restored dump, a database made by hand or by an IDE run, or one used by an older version of this skill): $summary."
+                Info "If that is expected, carry on: the next start makes it this project's database (its logic is synced in and, with the dev drop settings, tables of any other logic are dropped). If this app should start on an empty database: setup -AppId <new id>."
+            }
+        }
+    }
+    if ($blockers.Count) {
+        if ($Enforce) {
+            $script:DbStartBlocked = $true
+            $script:DbBlockReasons = $blockers
+        } else {
+            Info "start / start-server / restart will refuse to run on '$db' until this is resolved: give this project its own database (setup -AppId <new id>), or start with -TakeOverDb if the other project is meant to give it up."
+        }
+    }
+}
+
+# Lowercased namespaces of the project's own modules (NAMESPACE, else the
+# MODULE name), from the same .lsf roots Report-ProjectLsfFiles loads.
+function Get-ProjectNamespaces {
+    $srcRoots = @(@("src\main\lsfusion", "src\main\resources") |
+        ForEach-Object { Join-Path $ProjectDir $_ } | Where-Object { Test-Path $_ })
+    $lsf = if ($srcRoots.Count) { @($srcRoots | ForEach-Object { Get-ChildItem $_ -Recurse -Filter *.lsf -ErrorAction SilentlyContinue }) }
+           else { @(Get-ChildItem $ProjectDir -File -Filter *.lsf -ErrorAction SilentlyContinue) }
+    $ns = foreach ($f in $lsf) {
+        $text = ""
+        try { $text = [IO.File]::ReadAllText($f.FullName) } catch { continue }
+        $m = [regex]::Match($text, '(?m)^\s*NAMESPACE\s+(\w+)\s*;')
+        if (-not $m.Success) { $m = [regex]::Match($text, '(?m)^\s*MODULE\s+(\w+)\s*;') }
+        if ($m.Success) { $m.Groups[1].Value.ToLowerInvariant() }
+    }
+    return @($ns | Sort-Object -Unique)
+}
+
+# -ForStart: called right before a server launch - the neighbour checks may
+# then block it ($script:DbStartBlocked, see Test-DatabaseNeighbours).
+function Ensure-Database($cfg, [switch]$ForStart) {
     # native psql/createdb may write to stderr; keep redirects non-terminating.
     $ErrorActionPreference = 'SilentlyContinue'
+    $script:DbStartBlocked = $false
+    $script:DbBlockReasons = @()
+    $script:DbOwnerIsSelf = $false
+    $script:DbForeignComment = $false
     # Freshness signal for Sync-InitMarker: $true when the database was NOT
     # there and had to be (re)created - lightstart must not run against it
     # (no Reflection rows, no stats). Stays $false when psql is unavailable
@@ -871,6 +1200,7 @@ function Ensure-Database($cfg) {
     }
     if ("$exists".Trim() -eq "1") {
         Info "Database '$($cfg.dbName)' already exists."
+        Test-DatabaseNeighbours $cfg -Enforce:$ForStart
         return
     }
     # A successful probe found no row: the DB is missing, so whatever ends up
@@ -883,7 +1213,11 @@ function Ensure-Database($cfg) {
         $createdb = Join-Path (Split-Path $psql -Parent) "createdb.exe"
         if (-not (Test-Path $createdb)) { $createdb = "createdb" }
         & $createdb -U $cfg.dbUser -h $hp.Host -p $hp.Port $cfg.dbName 2>$null
-        if ($LASTEXITCODE -eq 0) { Ok "Created database '$($cfg.dbName)'." }
+        if ($LASTEXITCODE -eq 0) {
+            Ok "Created database '$($cfg.dbName)'."
+            # Born here, so it is this project's from the first second.
+            $script:DbOwnerIsSelf = [bool](Set-DbOwner $cfg)
+        }
         else { Warn "Could not create database (lsFusion will try on startup)." }
     } catch {
         Warn "Database creation attempt failed: $_"
@@ -908,14 +1242,11 @@ function Sync-InitMarker($cfg) {
     if ($script:DbKnownFresh) {
         $reason = "database '$($cfg.dbName)' had to be created"
     } else {
-        # ReadAllText mirrors the WriteAllText below (UTF-8, BOM tolerated),
-        # where PS 5.1 Get-Content would decode a BOM-less file as ANSI and
-        # mangle a non-ASCII db.name into a perpetual false repoint. -cne
-        # because PostgreSQL database names are case-sensitive. An EMPTY
-        # marker (or an unreadable one) is adopted as matching on purpose:
-        # failing it would surprise an existing install with a full start.
-        $initializedFor = ""
-        try { $initializedFor = ("" + [IO.File]::ReadAllText($marker)).Trim().TrimStart([char]0xFEFF) } catch { }
+        # Get-InitMarkerDb reads it BOM-tolerant (see there). -cne because
+        # PostgreSQL database names are case-sensitive. An EMPTY marker (or
+        # an unreadable one) is adopted as matching on purpose: failing it
+        # would surprise an existing install with a full start.
+        $initializedFor = "$(Get-InitMarkerDb)"
         if ($initializedFor -and ($initializedFor -cne "$($cfg.dbName)")) {
             $reason = "db.name repointed ('$initializedFor' -> '$($cfg.dbName)')"
         }
@@ -1934,8 +2265,23 @@ function Cmd-StartServer {
 
     $mode = Resolve-LaunchMode $cfg
 
+    # The database checks run while this project's own server (if any) is
+    # still up - its connections are recognized as its own - so a refused
+    # start changes nothing: nothing is stopped, the running server stays.
+    Ensure-Database $cfg -ForStart
+    if ($script:DbStartBlocked) {
+        if ($TakeOverDb) {
+            Warn "-TakeOverDb: starting on '$($cfg.dbName)' anyway - it becomes this project's database ($($script:DbBlockReasons -join '; '))."
+        } else {
+            # Refused BEFORE the JVM: the schema sync is what drops the other
+            # project's tables, and a warning printed seconds before it
+            # cannot be acted on.
+            Bad "Not starting: database '$($cfg.dbName)' is not this project's alone - $($script:DbBlockReasons -join '; ')."
+            Info "Starting would sync this project's logic into it and drop the other project's tables and data. Nothing was stopped: a running server of this project keeps running. Give this project its own database: setup -AppId <new id>, then start. Only if the other project is meant to give the database up (or it is this very project in a new folder), start with -TakeOverDb."
+            exit 1
+        }
+    }
     Stop-Tracked $ServerPid @($cfg.rmiPort, $cfg.httpPort, $cfg.webSocketPort) "Previous application server"
-    Ensure-Database $cfg
     Sync-InitMarker $cfg
 
     Sync-ConfSettings $cfg
@@ -2080,6 +2426,17 @@ function Cmd-StartServer {
     "$($java.Path) $($jvmArgs -join ' ')" | Set-Content -Path $launchCmdFile -Encoding UTF8
     Info "Launching java ($(($cp -split ';').Count) classpath entries; full command line: $launchCmdFile)"
     Remove-Item $ServerOut, $ServerErr -ErrorAction SilentlyContinue
+    # Record this project as the database's owner BEFORE the JVM touches it:
+    # whatever happens to this start, the database is now this project's,
+    # and another project pointed at it is told so by name. $false when the
+    # database does not exist yet (psql probe failed - lsFusion creates it):
+    # retried after a confirmed start below. A comment someone else put on
+    # the database is never replaced: no record then, and the checks treat
+    # the database as unrecorded (the init marker adopts it once started).
+    $ownerRecorded = $script:DbOwnerIsSelf -or $script:DbForeignComment
+    if ($script:DbForeignComment) {
+        Info "Database '$($cfg.dbName)' carries a comment of its own - left as it is, so no owner record is written."
+    } elseif (-not $ownerRecorded) { $ownerRecorded = [bool](Set-DbOwner $cfg) }
     # Detached from this shell's process tree (see Start-DetachedJvm): the
     # server must survive the tool call, a TaskStop and the CLI process.
     $proc = Start-DetachedJvm $java.Path $jvmArgs $ProjectDir $ServerOut $ServerErr $ServerPid "server"
@@ -2127,6 +2484,7 @@ function Cmd-StartServer {
         # initialized; Sync-InitMarker compares it (BOM-less on purpose).
         if ($bind.state -ne 'mismatch') {
             [IO.File]::WriteAllText($initMarker, "$($cfg.dbName)")
+            if (-not $ownerRecorded) { Set-DbOwner $cfg | Out-Null }
         }
     } elseif ($verdict -eq "failed") {
         Bad "Application server process exited during startup. Last log lines:"
@@ -2580,6 +2938,8 @@ function Cmd-Status {
         if ($exists -ne "1")   { Warn "Database      : $($cfg.dbName) (does not exist yet - created on first start)" }
         elseif ([int]$cnt -gt 0) { Ok "Database      : $($cfg.dbName) ($cnt connection(s))" }
         else                   { Info "Database      : $($cfg.dbName) (exists, no connections)" }
+        # Neighbours / inherited data: same warnings as setup and start.
+        if ($exists -eq "1") { Test-DatabaseNeighbours $cfg }
         if (Process-Alive $sPid) {
             $bind = Test-DbBinding $cfg $sPid
             if ($bind.state -eq 'mismatch') {
@@ -5216,6 +5576,13 @@ Common options:
                         Reflection tables (scheduler tasks pick actions via
                         actionCanonicalName) - one full restart, then back to
                         light starts.
+  -TakeOverDb           start / start-server / restart: start even though the
+                        database was last started by another project (its
+                        path is printed) or another lsFusion server is
+                        connected to it. The database becomes this project's;
+                        the other project's tables are dropped by the sync.
+                        Normally give this project its own database instead:
+                        setup -AppId <new id>.
   -RefreshWar           setup only: re-download the client war at the SAME
                         version (current -SNAPSHOT build). The fix when the war
                         and the server jar drift apart across snapshot builds
